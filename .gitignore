@@ -1,1 +1,25 @@
-venv
+# Virtual environments
+venv/
+.venv/
+
+# Raw VIINA datasets (keep processed tables and settlement tessellation)
+Data/*
+!Data/processed
+!Data/gn_UA_tess.geojson
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# macOS Finder metadata
+.DS_Store
+._*
+
+# Editor / IDE local settings
+.idea/
+.vscode/

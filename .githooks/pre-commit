@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Git pre-commit hook: strip Jupyter notebook outputs and volatile metadata.
+
+Enable once per clone with:
+    git config core.hooksPath .githooks
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+VOLATILE_CELL_META = ("execution", "ExecuteTime", "collapsed", "scrolled")
+VOLATILE_NB_META = ("execution", "widgets")
+
+
+def strip_notebook(nb_path: Path) -> bool:
+    """Strip outputs, execution_count, and volatile metadata from a notebook in place.
+
+    Returns True if the file content changed, False otherwise.
+    """
+    raw = nb_path.read_text(encoding="utf-8")
+    nb = json.loads(raw)
+
+    nb_meta = nb.get("metadata", {})
+    for key in VOLATILE_NB_META:
+        nb_meta.pop(key, None)
+
+    for cell in nb.get("cells", []):
+        if cell.get("cell_type") == "code":
+            cell["outputs"] = []
+            cell["execution_count"] = None
+        c_meta = cell.get("metadata", {})
+        for key in VOLATILE_CELL_META:
+            c_meta.pop(key, None)
+
+    cleaned = json.dumps(nb, indent=1, ensure_ascii=False) + "\n"
+    if cleaned != raw:
+        nb_path.write_text(cleaned, encoding="utf-8")
+        return True
+    return False
+
+
+def main() -> int:
+    staged = subprocess.check_output(
+        ["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACM"]
+    )
+    nb_files = [
+        Path(p)
+        for p in staged.decode("utf-8").split("\0")
+        if p and p.endswith(".ipynb")
+    ]
+    if not nb_files:
+        return 0
+
+    unstaged = subprocess.check_output(["git", "diff", "--name-only", "-z"])
+    unstaged_set = {Path(p) for p in unstaged.decode("utf-8").split("\0") if p}
+
+    for nb_path in nb_files:
+        if nb_path in unstaged_set:
+            print(
+                f"[pre-commit] '{nb_path}' має одночасно staged і unstaged зміни. "
+                f"Виконайте `git add {nb_path}` повністю перед комітом.",
+                file=sys.stderr,
+            )
+            return 1
+        if strip_notebook(nb_path):
+            subprocess.check_call(["git", "add", "--", str(nb_path)])
+            print(f"[pre-commit] Очищено outputs/метадані та переіндексовано: {nb_path}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

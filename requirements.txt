@@ -1,0 +1,15 @@
+pandas
+numpy
+geopandas
+shapely
+pyproj
+pyogrio
+networkx
+folium
+scipy
+matplotlib
+seaborn
+jupyterlab
+ipykernel
+pyarrow
+python-louvain
