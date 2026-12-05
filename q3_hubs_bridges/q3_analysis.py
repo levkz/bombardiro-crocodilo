@@ -1,8 +1,8 @@
-"""Mock implementation for Question 3: Hubs, Bridges & Frontline Distance (Ліда).
+"""Питання 3: хаби, мости та відстань до лінії фронту (Ліда).
 
-Replace the mock bodies with full NetworkX (pagerank, betweenness_centrality
-with `inv_weight`, k_core) and GeoPandas (tessellation area join, frontline
-zone aggregation, pairwise hub distances) computations.
+Хаби — PageRank, мости — betweenness centrality (з inv_weight),
+структурне ядро — k-core. Потім порівнюємо метрики за зонами фронту
+та рахуємо площу ядра за полігонами з gn_UA_tess.geojson.
 """
 
 from __future__ import annotations
@@ -11,54 +11,72 @@ import geopandas as gpd
 import networkx as nx
 import pandas as pd
 
+from uav_utils import nodes_to_geodataframe
+
+# Проєкція в метрах (UTM 36N), щоб площа і відстані рахувались правильно
+CRS_METRIC = "EPSG:32636"
+
 
 def identify_hubs_and_bridges(
     G: nx.Graph,
     nodes_df: pd.DataFrame,
     top_n: int = 10,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """[MOCK] Rank settlements as UAV network hubs (PageRank) and bridges (Betweenness).
+    """Знаходить хаби (PageRank), мости (betweenness) та ядро графа (k-core).
 
     Args:
-        G: Weighted undirected co-occurrence ``nx.Graph`` (edges carry ``weight`` and
-            ``inv_weight = 1 / weight``).
-        nodes_df: Node attribute ``pd.DataFrame`` containing ``geonameid``,
-            ``asciiname``, ``ADM1_NAME``, ``attack_days``, ``distfront_ref_km``,
-            and ``frontline_zone``.
-        top_n: Number of top hub and bridge rows to return in the ranking tables.
+        G: зважений граф синхронних атак (на ребрах є ``weight`` та ``inv_weight``).
+        nodes_df: таблиця населених пунктів (``geonameid``, ``asciiname``,
+            ``ADM1_NAME``, ``attack_days``, ``distfront_ref_km``, ``frontline_zone``).
+        top_n: скільки найважливіших міст показати в таблицях хабів і мостів.
 
     Returns:
-        Tuple ``(enriched_nodes_df, top_hubs_df, top_bridges_df)``:
-        - ``enriched_nodes_df``: ``pd.DataFrame`` of active graph nodes enriched with
-          ``['pagerank', 'betweenness', 'core_number', 'in_max_k_core', 'is_mock']``.
-        - ``top_hubs_df``: Top ``top_n`` settlements sorted descending by ``pagerank``.
-        - ``top_bridges_df``: Top ``top_n`` settlements sorted descending by ``betweenness``.
+        ``(enriched_nodes_df, top_hubs_df, top_bridges_df)``:
+        - ``enriched_nodes_df``: усі міста з графа + колонки ``pagerank``,
+          ``betweenness``, ``core_number``, ``in_max_k_core``, ``is_mock``;
+        - ``top_hubs_df``: топ-``top_n`` міст за ``pagerank``;
+        - ``top_bridges_df``: топ-``top_n`` міст за ``betweenness``.
     """
+    # Беремо лише ті міста, які є в графі
     active = nodes_df[nodes_df["geonameid"].isin(G.nodes())].copy()
+
+    # Якщо граф порожній — повертаємо порожні таблиці з потрібними колонками
     if active.empty:
-        empty = active.assign(
-            pagerank=pd.Series(dtype=float),
-            betweenness=pd.Series(dtype=float),
-            core_number=pd.Series(dtype=int),
-            in_max_k_core=pd.Series(dtype=bool),
-            is_mock=pd.Series(dtype=bool),
-        )
-        return empty, empty.copy(), empty.copy()
+        active["pagerank"] = pd.Series(dtype=float)
+        active["betweenness"] = pd.Series(dtype=float)
+        active["core_number"] = pd.Series(dtype=int)
+        active["in_max_k_core"] = pd.Series(dtype=bool)
+        active["is_mock"] = pd.Series(dtype=bool)
+        return active, active.copy(), active.copy()
 
-    # [MOCK] Derive synthetic rankings from degree & attack_days instead of PageRank/Betweenness.
-    deg_map = dict(G.degree())
-    active["degree"] = active["geonameid"].map(deg_map).fillna(0).astype(int)
-    total_days = max(float(active["attack_days"].sum()), 1.0)
-    active["pagerank"] = (active["attack_days"] / total_days).round(6)
-    active["betweenness"] = (active["degree"] / max(float(active["degree"].max()), 1.0) * 0.25).round(6)
-    active["core_number"] = active["degree"].clip(upper=10)
-    max_core = int(active["core_number"].max())
-    active["in_max_k_core"] = active["core_number"] == max_core
-    active["is_mock"] = True
+    # 1. ХАБИ: PageRank. Тут weight = сила зв'язку (більше спільних днів — важливіше).
+    pagerank = nx.pagerank(G, weight="weight")
 
-    top_hubs = active.sort_values("pagerank", ascending=False).head(top_n).reset_index(drop=True)
-    top_bridges = active.sort_values("betweenness", ascending=False).head(top_n).reset_index(drop=True)
-    return active.reset_index(drop=True), top_hubs, top_bridges
+    # 2. МОСТИ: betweenness. Алгоритм шукає найкоротші шляхи і вважає вагу "довжиною",
+    #    тому даємо inv_weight = 1 / weight: сильний зв'язок = коротка дорога.
+    betweenness = nx.betweenness_centrality(G, weight="inv_weight", normalized=True)
+
+    # 3. ЯДРО: core_number — для кожного міста номер "шару цибулини" (k),
+    #    а nx.k_core(G) без k повертає найглибше (максимальне) ядро.
+    core_numbers = nx.core_number(G)
+    max_core_graph = nx.k_core(G)
+    max_core_nodes = list(max_core_graph.nodes())
+
+    # Додаємо результати як нові колонки (словник geonameid -> значення)
+    active["pagerank"] = active["geonameid"].map(pagerank)
+    active["betweenness"] = active["geonameid"].map(betweenness)
+    active["core_number"] = active["geonameid"].map(core_numbers)
+    active["in_max_k_core"] = active["geonameid"].isin(max_core_nodes)
+    active["is_mock"] = False
+
+    # Сортуємо від найважливішого і беремо перші top_n рядків
+    top_hubs = active.sort_values("pagerank", ascending=False).head(top_n)
+    top_bridges = active.sort_values("betweenness", ascending=False).head(top_n)
+
+    active = active.reset_index(drop=True)
+    top_hubs = top_hubs.reset_index(drop=True)
+    top_bridges = top_bridges.reset_index(drop=True)
+    return active, top_hubs, top_bridges
 
 
 def analyze_kcore_and_frontline_zones(
@@ -66,55 +84,84 @@ def analyze_kcore_and_frontline_zones(
     enriched_nodes_df: pd.DataFrame,
     tess_gdf: gpd.GeoDataFrame,
 ) -> tuple[pd.DataFrame, gpd.GeoDataFrame]:
-    """[MOCK] Compute k-core tessellated territory area and aggregate metrics by frontline zone.
+    """Порівнює метрики за зонами фронту та рахує площу k-core ядра.
 
     Args:
-        G: Weighted undirected co-occurrence ``nx.Graph`` (used in full implementation
-            for ``nx.k_core``).
-        enriched_nodes_df: Output ``enriched_nodes_df`` from :func:`identify_hubs_and_bridges`.
-        tess_gdf: ``gpd.GeoDataFrame`` of settlement polygons from ``gn_UA_tess.geojson``
-            projected to ``EPSG:32636`` and keyed by integer ``geonameid``.
+        G: зважений граф синхронних атак.
+        enriched_nodes_df: результат :func:`identify_hubs_and_bridges`.
+        tess_gdf: полігони населених пунктів з ``gn_UA_tess.geojson``
+            (колонка ``geonameid``).
 
     Returns:
-        Tuple ``(zone_summary_df, core_tess_gdf)``:
-        - ``zone_summary_df``: ``pd.DataFrame`` grouped by ``frontline_zone`` with columns
-          ``['frontline_zone', 'n_nodes', 'mean_pagerank', 'mean_betweenness',
-          'median_distfront_km', 'n_in_max_k_core', 'is_mock']``.
-        - ``core_tess_gdf``: ``gpd.GeoDataFrame`` (CRS ``EPSG:32636``) of tessellated
-          polygons belonging to the ``in_max_k_core`` subset, with ``tess_area_km2``.
+        ``(zone_summary_df, core_tess_gdf)``:
+        - ``zone_summary_df``: по одному рядку на зону фронту з колонками
+          ``n_nodes``, ``mean_pagerank``, ``mean_betweenness``,
+          ``median_distfront_km``, ``n_in_max_k_core``, ``is_mock``;
+        - ``core_tess_gdf``: полігони міст із максимального k-core
+          (у ``EPSG:32636``) з площею ``tess_area_km2``.
     """
-    _ = G
-    zone_summary_df = (
-        enriched_nodes_df.groupby("frontline_zone", as_index=False)
-        .agg(
-            n_nodes=("geonameid", "count"),
-            mean_pagerank=("pagerank", "mean"),
-            mean_betweenness=("betweenness", "mean"),
-            median_distfront_km=("distfront_ref_km", "median"),
-            n_in_max_k_core=("in_max_k_core", "sum"),
-        )
-        .assign(is_mock=True)
-        .sort_values("median_distfront_km")
-        .reset_index(drop=True)
+    # 1. Зведення по зонах: < 50 km, 50–150 km, > 150 km
+    zone_summary_df = enriched_nodes_df.groupby("frontline_zone", as_index=False).agg(
+        n_nodes=("geonameid", "count"),
+        mean_pagerank=("pagerank", "mean"),
+        mean_betweenness=("betweenness", "mean"),
+        median_distfront_km=("distfront_ref_km", "median"),
+        n_in_max_k_core=("in_max_k_core", "sum"),
     )
+    zone_summary_df["is_mock"] = False
+    # Від найближчої до фронту зони до найвіддаленішої
+    zone_summary_df = zone_summary_df.sort_values("median_distfront_km").reset_index(drop=True)
 
-    core_nodes = enriched_nodes_df[enriched_nodes_df["in_max_k_core"]].copy()
-    utm_tess = tess_gdf.to_crs("EPSG:32636") if tess_gdf.crs != "EPSG:32636" else tess_gdf
-    core_tess_gdf = utm_tess.merge(
-        core_nodes[
-            [
-                "geonameid",
-                "attack_days",
-                "pagerank",
-                "betweenness",
-                "core_number",
-                "distfront_ref_km",
-                "frontline_zone",
-            ]
-        ],
-        on="geonameid",
-        how="inner",
-    )
+    # 2. Міста максимального k-core ядра
+    core_ids = list(nx.k_core(G).nodes())
+    core_nodes = enriched_nodes_df[enriched_nodes_df["geonameid"].isin(core_ids)]
+    core_columns = [
+        "geonameid",
+        "attack_days",
+        "pagerank",
+        "betweenness",
+        "core_number",
+        "distfront_ref_km",
+        "frontline_zone",
+    ]
+
+    # 3. Переводимо полігони в метри і приєднуємо до них міста ядра
+    #    (how="inner" — залишаються лише полігони міст з ядра)
+    utm_tess = tess_gdf.to_crs(CRS_METRIC)
+    core_tess_gdf = utm_tess.merge(core_nodes[core_columns], on="geonameid", how="inner")
+
+    # 4. Площа: .area дає м², ділимо на 1 000 000, щоб отримати км²
     core_tess_gdf["tess_area_km2"] = (core_tess_gdf.geometry.area / 1e6).round(3)
-    core_tess_gdf["is_mock"] = True
+    core_tess_gdf["is_mock"] = False
     return zone_summary_df, core_tess_gdf
+
+
+def hub_distances_km(top_hubs_df: pd.DataFrame, n_hubs: int = 5) -> pd.DataFrame:
+    """Рахує відстані (км) між кожною парою головних хабів.
+
+    Args:
+        top_hubs_df: таблиця хабів (``top_hubs_df`` з :func:`identify_hubs_and_bridges`),
+            має колонки ``asciiname``, ``latitude``, ``longitude``.
+        n_hubs: скільки перших хабів брати.
+
+    Returns:
+        Таблиця з колонками ``hub_1``, ``hub_2``, ``distance_km``.
+    """
+    # Точки міст у метровій проєкції
+    hubs = nodes_to_geodataframe(top_hubs_df.head(n_hubs), crs=CRS_METRIC).reset_index(drop=True)
+
+    rows = []
+    # Перебираємо всі пари (i, j), де j > i, щоб не рахувати пару двічі
+    for i in range(len(hubs)):
+        for j in range(i + 1, len(hubs)):
+            point_1 = hubs.geometry[i]
+            point_2 = hubs.geometry[j]
+            distance_km = point_1.distance(point_2) / 1e3  # метри -> кілометри
+            rows.append(
+                {
+                    "hub_1": hubs["asciiname"][i],
+                    "hub_2": hubs["asciiname"][j],
+                    "distance_km": round(distance_km, 1),
+                }
+            )
+    return pd.DataFrame(rows, columns=["hub_1", "hub_2", "distance_km"])

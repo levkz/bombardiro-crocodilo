@@ -37,7 +37,7 @@
    - Приєднати тесельовані полігони з `Data/gn_UA_tess.geojson` (`uav_utils.load_tessellation`) та підрахувати сумарну площу ядра `k-core` через `.area / 1e6` (км²).
    - Виміряти попарні відстані `.distance() / 1e3` (км) між головними хабами.
 
-> **Поточний статус:** файл `q3_analysis.py` містить **mock-реалізацію** зі збереженими інтерфейсами. Замініть mock-оцінки на реальні `nx.pagerank`, `nx.betweenness_centrality` та `nx.k_core`.
+> **Поточний статус:** `q3_analysis.py` містить реальну реалізацію: `nx.pagerank`, `nx.betweenness_centrality` (з `inv_weight`), `nx.core_number` / `nx.k_core`, площу ядра через полігони та відстані між хабами (`hub_distances_km`).
 
 ---
 
@@ -67,3 +67,10 @@
 - **Вихід (`Output`):** кортеж `(zone_summary_df, core_tess_gdf)`:
   - `zone_summary_df: pd.DataFrame` — агрегація по `frontline_zone`: `n_nodes`, `mean_pagerank`, `mean_betweenness`, `median_distfront_km`, `n_in_max_k_core`, `is_mock`.
   - `core_tess_gdf: gpd.GeoDataFrame` (CRS `EPSG:32636`) — полігони населених пунктів `k-core` ядра з обчисленою колонкою `tess_area_km2`.
+
+### 3. `hub_distances_km(top_hubs_df, n_hubs=5)`
+
+Рахує попарні відстані між головними хабами (`.distance() / 1e3`, км) у проєкції `EPSG:32636`.
+
+- **Вхід (`Input`):** `top_hubs_df` — результат `identify_hubs_and_bridges`; `n_hubs` — скільки перших хабів брати.
+- **Вихід (`Output`):** `pd.DataFrame` з колонками `hub_1`, `hub_2`, `distance_km`.
