@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from uav_utils import (
+from data_preprocessing import (
     aggregate_daily_places,
     build_cooccurrence_edges,
     build_node_table,

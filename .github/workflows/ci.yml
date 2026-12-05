@@ -55,7 +55,7 @@ jobs:
 
       - name: Compile Python modules
         run: |
-          python -m compileall -q uav_utils.py prepare_data.py q1_clusters_density q2_topological_center q3_hubs_bridges visualization
+          python -m compileall -q data_preprocessing.py uav_utils.py prepare_data.py q1_clusters_density q2_topological_center q3_hubs_bridges visualization
 
       - name: Install runtime dependencies and run smoke tests
         run: |
@@ -65,6 +65,7 @@ jobs:
           import networkx as nx
           import pandas as pd
 
+          from data_preprocessing import build_cooccurrence_edges, build_node_table, classify_frontline_zone
           from uav_utils import build_nx_graph, compute_graph_metrics, nodes_to_geodataframe
           import q1_clusters_density
           import q2_topological_center
@@ -85,6 +86,7 @@ jobs:
           metrics = compute_graph_metrics(G)
           assert len(metrics) == 3
           assert metrics.attrs["graph_summary"]["n_edges"] == 3
+          assert classify_frontline_zone(30.0) == "< 50 km (прифронтова)"
           gdf = nodes_to_geodataframe(nodes, crs="EPSG:32636")
           assert len(gdf) == 3
           print("CI smoke tests passed.")
