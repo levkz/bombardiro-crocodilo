@@ -15,9 +15,9 @@ fi
 if [ ! -d "$VENV_DIR" ]; then
     echo "Creating virtual environment in $VENV_DIR..."
     if command -v uv >/dev/null 2>&1; then
-        uv venv --python 3.12 "$VENV_DIR" || uv venv "$VENV_DIR"
-    elif command -v python3.12 >/dev/null 2>&1; then
-        python3.12 -m venv "$VENV_DIR"
+        uv venv --python 3.14 "$VENV_DIR" || uv venv "$VENV_DIR"
+    elif command -v python3.14 >/dev/null 2>&1; then
+        python3.14 -m venv "$VENV_DIR"
     else
         python3 -m venv "$VENV_DIR"
     fi

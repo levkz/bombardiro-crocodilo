@@ -5,8 +5,6 @@ Enable once per clone with:
     git config core.hooksPath .githooks
 """
 
-from __future__ import annotations
-
 import json
 import subprocess
 import sys
