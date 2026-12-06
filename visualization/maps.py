@@ -9,17 +9,21 @@
 передачею у ``Folium`` геометрії переводяться у ``EPSG:4326``.
 """
 
-from __future__ import annotations
-
+from collections.abc import Iterable
+import html
 import math
+import numbers
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import folium
 import geopandas as gpd
 import networkx as nx
+import numpy as np
 import pandas as pd
 from folium.plugins import HeatMap, PolyLineTextPath
+from shapely.geometry import MultiPolygon, Polygon
+from shapely.ops import unary_union
 
 UKRAINE_CENTER = [48.5, 31.5]
 METRIC_CRS = "EPSG:32636"
@@ -35,6 +39,7 @@ COMMUNITY_PALETTE = [
 
 DIFF_ZONE_STYLES = {
     "persistent_intersection": ("#7c3aed", "Стабільні зони (є у 2025 і 2026)"),
+    "changed_symmetric_diff": ("#d97706", "Змінені зони (симетрична різниця 2025 △ 2026)"),
     "new_in_2026": ("#dc2626", "Нові зони у 2026"),
     "disappeared_in_2026": ("#6b7280", "Зниклі у 2026 (були у 2025)"),
     "only_2025": ("#6b7280", "Лише у 2025"),
@@ -82,6 +87,17 @@ def _to_wgs84_geojson(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gdf.to_crs(WGS84_CRS)
 
 
+def _normalize_geometry(geom: Any) -> Any:
+    """Extract polygonal parts from a ``GeometryCollection`` for GeoJSON tooltip compatibility."""
+    if geom is None or getattr(geom, "is_empty", True):
+        return geom
+    if geom.geom_type == "GeometryCollection":
+        polys = [g for g in geom.geoms if isinstance(g, (Polygon, MultiPolygon)) and not g.is_empty]
+        if polys:
+            return unary_union(polys)
+    return geom
+
+
 def _prepare_gdf(gdf: gpd.GeoDataFrame | None, columns: Iterable[str]) -> gpd.GeoDataFrame | None:
     """Project to WGS84 and keep only existing, JSON-friendly attribute columns.
 
@@ -99,13 +115,31 @@ def _prepare_gdf(gdf: gpd.GeoDataFrame | None, columns: Iterable[str]) -> gpd.Ge
     if gdf.empty:
         return None
     keep = [c for c in columns if c in gdf.columns and c != gdf.geometry.name]
-    out = gdf[keep + [gdf.geometry.name]].copy()
+    geom_col = gdf.geometry.name
+    out = gdf[keep + [geom_col]].copy()
+    out[geom_col] = out[geom_col].apply(_normalize_geometry)
+    out = out[out[geom_col].notna() & ~out[geom_col].is_empty]
+    if out.empty:
+        return None
     for col in keep:
         if pd.api.types.is_float_dtype(out[col]):
-            out[col] = out[col].round(3)
+            max_abs = out[col].abs().max(skipna=True)
+            decimals = 5 if pd.notna(max_abs) and max_abs < 1 else 3
+            out[col] = out[col].round(decimals)
         elif not pd.api.types.is_numeric_dtype(out[col]):
-            out[col] = out[col].astype(str)
+            out[col] = out[col].where(out[col].notna(), "—").astype(str)
     return out
+
+
+def _is_na(value: Any) -> bool:
+    """Return True if a scalar value is None/NaN/pd.NA without failing on containers."""
+    if value is None:
+        return True
+    try:
+        res = pd.isna(value)
+        return bool(res) if isinstance(res, (bool, np.bool_)) else False
+    except (TypeError, ValueError):
+        return False
 
 
 def _community_color(community_id: Any) -> str:
@@ -119,28 +153,34 @@ def _community_color(community_id: Any) -> str:
 
 def _fmt(value: Any) -> str:
     """Pretty-format a scalar metric for popups."""
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         return "так" if value else "ні"
-    if isinstance(value, float):
-        if math.isnan(value):
+    if _is_na(value):
+        return "—"
+    if isinstance(value, numbers.Integral):
+        return f"{int(value):,}".replace(",", " ")
+    if isinstance(value, numbers.Real):
+        val = float(value)
+        if not math.isfinite(val):
             return "—"
-        if value != 0 and abs(value) < 0.01:
-            return f"{value:.5f}"
-        return f"{value:,.2f}".replace(",", " ")
-    if isinstance(value, int):
-        return f"{value:,}".replace(",", " ")
+        if val != 0 and abs(val) < 0.01:
+            return f"{val:.5f}"
+        return f"{val:,.2f}".replace(",", " ")
     return str(value)
 
 
 def _popup_html(title: str, rows: dict[str, Any]) -> str:
     """Build a small HTML table for a ``folium.Popup``."""
     body = "".join(
-        f"<tr><td style='padding:2px 8px 2px 0;color:#555'>{k}</td>"
-        f"<td style='padding:2px 0'><b>{_fmt(v)}</b></td></tr>"
+        f"<tr><td style='padding:2px 8px 2px 0;color:#555'>{html.escape(str(k))}</td>"
+        f"<td style='padding:2px 0'><b>{html.escape(_fmt(v))}</b></td></tr>"
         for k, v in rows.items()
         if v is not None
     )
-    return f"<div style='font-size:13px;min-width:200px'><h4 style='margin:0 0 6px'>{title}</h4><table>{body}</table></div>"
+    return (
+        f"<div style='font-size:13px;min-width:200px'>"
+        f"<h4 style='margin:0 0 6px'>{html.escape(str(title))}</h4><table>{body}</table></div>"
+    )
 
 
 def _add_legend(m: folium.Map, title: str, items: list[tuple[str, str, str]]) -> None:
@@ -186,8 +226,8 @@ def _fit_to(m: folium.Map, gdfs: Iterable[gpd.GeoDataFrame | None], points: Iter
     for lat, lon in points:
         lats.append(lat)
         lons.append(lon)
-    lats = [v for v in lats if v == v]
-    lons = [v for v in lons if v == v]
+    lats = [v for v in lats if isinstance(v, numbers.Real) and math.isfinite(v)]
+    lons = [v for v in lons if isinstance(v, numbers.Real) and math.isfinite(v)]
     if lats and lons:
         m.fit_bounds([[min(lats), min(lons)], [max(lats), max(lons)]], padding=(20, 20))
 
@@ -197,6 +237,8 @@ def _point_latlon(geom: Any, crs: str = METRIC_CRS) -> list[float] | None:
     if geom is None or getattr(geom, "is_empty", True):
         return None
     pt = gpd.GeoSeries([geom], crs=crs).to_crs(WGS84_CRS).iloc[0]
+    if pt.geom_type != "Point":
+        pt = pt.centroid
     return [pt.y, pt.x]
 
 
@@ -210,6 +252,8 @@ def _node_latlon(node: Any) -> list[float] | None:
         return None
     if isinstance(node, (list, tuple)) and len(node) == 2:
         return [float(node[0]), float(node[1])]
+    if not hasattr(node, "get") and isinstance(node, (int, float, str, np.integer)):
+        return None
     getter = node.get if hasattr(node, "get") else (lambda k, d=None: getattr(node, k, d))
     lat, lon = getter("latitude", None), getter("longitude", None)
     if lat is not None and lon is not None and pd.notna(lat) and pd.notna(lon):
@@ -221,8 +265,9 @@ def _node_name(node: Any) -> str:
     """Human readable node name."""
     if hasattr(node, "get"):
         for key in ("asciiname", "name", "geonameid", "node"):
-            if node.get(key) is not None:
-                return str(node.get(key))
+            val = node.get(key)
+            if not _is_na(val):
+                return str(val)
     return str(node)
 
 
@@ -232,7 +277,8 @@ def _node_metrics(node: Any) -> dict[str, Any]:
         return {}
     return {
         k: v for k, v in node.items()
-        if k not in ("geometry", "latitude", "longitude") and isinstance(v, (int, float, str, bool))
+        if k not in ("geometry", "latitude", "longitude")
+        and isinstance(v, (bool, np.bool_, numbers.Integral, numbers.Real, str))
     }
 
 
@@ -296,15 +342,49 @@ def _heatmap_layer(nodes_df: pd.DataFrame | None, year: int) -> folium.FeatureGr
 def _clusters_layer(clusters: gpd.GeoDataFrame, year: int) -> tuple[folium.FeatureGroup, gpd.GeoDataFrame | None]:
     """Cluster polygons colored by ``community_id``; outline color encodes the year."""
     fg = folium.FeatureGroup(name=f"Кластери {year}", show=True)
-    gdf = _prepare_gdf(clusters, ["community_id", "n_nodes", "attack_days", "area_km2", "density"])
+    wanted = [
+        "community_id",
+        "n_nodes",
+        "total_attack_days",
+        "attack_days",
+        "main_regions",
+        "hull_type",
+        "area_km2",
+        "convex_area_km2",
+        "density",
+    ]
+    gdf = _prepare_gdf(clusters, wanted)
     if gdf is None:
         return fg, None
     gdf = gdf.copy()
     gdf["year"] = year
-    fields = [c for c in ("year", "community_id", "n_nodes", "attack_days", "area_km2", "density") if c in gdf.columns]
+    ordered = (
+        "year",
+        "community_id",
+        "n_nodes",
+        "total_attack_days",
+        "attack_days",
+        "main_regions",
+        "hull_type",
+        "area_km2",
+        "convex_area_km2",
+        "density",
+    )
+    fields = [
+        c for c in ordered
+        if c in gdf.columns and not (c == "attack_days" and "total_attack_days" in gdf.columns)
+    ]
     aliases = {
-        "year": "Рік", "community_id": "Кластер (community_id)", "n_nodes": "К-сть вузлів",
-        "attack_days": "Днів атак", "area_km2": "Площа, км²", "density": "Щільність",
+        "year": "Рік",
+        "community_id": "Кластер (community_id)",
+        "n_nodes": "К-сть вузлів",
+        "total_attack_days": "Днів атак",
+        "attack_days": "Днів атак",
+        "main_regions": "Основні області",
+        "hull_type": "Тип оболонки",
+        "area_km2": "Площа (concave), км²",
+        "convex_area_km2": "Опукла площа, км²",
+        "density": "Щільність",
     }
     outline = YEAR_COLORS.get(year, "#111827")
     dash = None if year == 2025 else "6, 4"
@@ -365,13 +445,17 @@ def build_q1_clusters_map(
     present_zones: list[str] = []
     if gdf_diff is not None and "zone_type" in gdf_diff.columns:
         present_zones = list(dict.fromkeys(gdf_diff["zone_type"].tolist()))
+        gdf_diff = gdf_diff.copy()
+        gdf_diff["zone_label"] = gdf_diff["zone_type"].map(
+            lambda z: DIFF_ZONE_STYLES.get(z, ("#16a34a", str(z)))[1]
+        )
 
         def diff_style(feat: dict) -> dict:
             color = DIFF_ZONE_STYLES.get(feat["properties"].get("zone_type"), ("#16a34a", ""))[0]
             return {"color": color, "weight": 2, "dashArray": "5, 5", "fillColor": color, "fillOpacity": 0.3}
 
-        fields = [c for c in ("zone_type", "area_km2") if c in gdf_diff.columns]
-        aliases = [{"zone_type": "Тип зони", "area_km2": "Площа, км²"}[f] for f in fields]
+        fields = [c for c in ("zone_label", "area_km2") if c in gdf_diff.columns]
+        aliases = [{"zone_label": "Тип зони", "area_km2": "Площа, км²"}[f] for f in fields]
         folium.GeoJson(
             gdf_diff,
             style_function=diff_style,
@@ -411,26 +495,41 @@ def _shortest_paths_latlon(info: dict[str, Any], source: Any) -> list[tuple[str,
     """Return ``(label, [[lat, lon], ...])`` paths from the barycenter to periphery nodes.
 
     Sources tried in order:
-        1. ``info["shortest_paths"]`` — precomputed paths (lists of node dicts / ``(lat, lon)``).
+        1. ``info["shortest_paths"]`` — precomputed paths (lists of node dicts / ``(lat, lon)`` / node IDs).
         2. ``info["graph"]`` (``nx.Graph`` with ``latitude``/``longitude`` node
            attributes) + ``info["periphery_nodes"]`` → ``nx.shortest_path``.
         3. Fallback — direct straight segment barycenter → periphery node.
     """
     result: list[tuple[str, list[list[float]]]] = []
+    graph = info.get("graph") or info.get("G")
+    enriched_gdf = info.get("nodes_enriched_gdf")
+    node_lookup: dict[Any, dict[str, Any]] = {}
+    if isinstance(enriched_gdf, pd.DataFrame) and "geonameid" in enriched_gdf.columns:
+        node_lookup = enriched_gdf.drop_duplicates("geonameid").set_index("geonameid").to_dict("index")
+
+    def _resolve_node(item: Any) -> Any:
+        if _node_latlon(item) is not None:
+            return item
+        if isinstance(graph, nx.Graph) and item in graph:
+            return graph.nodes[item]
+        if item in node_lookup:
+            return node_lookup[item]
+        return item
 
     pre = info.get("shortest_paths")
     if pre:
         items = pre.items() if isinstance(pre, dict) else enumerate(pre)
         for key, path in items:
-            coords = [c for c in (_node_latlon(p) for p in _as_list(path)) if c]
+            path_list = _as_list(path)
+            resolved = [_resolve_node(p) for p in path_list]
+            coords = [c for c in (_node_latlon(r) for r in resolved) if c]
             if len(coords) >= 2:
-                label = _node_name(path[-1]) if isinstance(path, list) and path else str(key)
+                label = _node_name(resolved[-1]) if resolved else str(key)
                 result.append((label, coords))
         return result
 
     periphery = _as_list(info.get("periphery_nodes"))
-    graph = info.get("graph") or info.get("G")
-    src_id = source.get("geonameid", source.get("node")) if hasattr(source, "get") else None
+    src_id = source.get("geonameid", source.get("node")) if hasattr(source, "get") else source
 
     if isinstance(graph, nx.Graph) and src_id in graph:
         for p in periphery:
@@ -441,22 +540,24 @@ def _shortest_paths_latlon(info: dict[str, Any], source: Any) -> list[tuple[str,
                 path_ids = nx.shortest_path(graph, src_id, tgt_id)
             except nx.NetworkXNoPath:
                 continue
-            coords = [c for c in (_node_latlon(graph.nodes[n]) for n in path_ids) if c]
+            coords = [c for c in (_node_latlon(_resolve_node(n)) for n in path_ids) if c]
             if len(coords) >= 2:
-                result.append((f"{_node_name(p)} ({len(path_ids) - 1} кроків)", coords))
+                result.append((f"{_node_name(_resolve_node(p))} ({len(path_ids) - 1} кроків)", coords))
         return result
 
     src_ll = _node_latlon(source)
     for p in periphery:
-        p_ll = _node_latlon(p)
+        p_ll = _node_latlon(_resolve_node(p))
         if src_ll and p_ll:
-            result.append((_node_name(p), [src_ll, p_ll]))
+            result.append((_node_name(_resolve_node(p)), [src_ll, p_ll]))
     return result
 
 
 def _shift_km(geom_a: Any, geom_b: Any) -> float | None:
     """Distance in km between two projected (EPSG:32636) geometries."""
     if geom_a is None or geom_b is None:
+        return None
+    if getattr(geom_a, "is_empty", False) or getattr(geom_b, "is_empty", False):
         return None
     return float(geom_a.distance(geom_b)) / 1000.0
 
@@ -465,6 +566,8 @@ def _add_shift_vector(fg: folium.FeatureGroup, a: list[float] | None, b: list[fl
                       color: str, label: str) -> None:
     """Draw a 2025 → 2026 arrow between two points."""
     if not a or not b:
+        return
+    if abs(a[0] - b[0]) < 1e-6 and abs(a[1] - b[1]) < 1e-6:
         return
     line = folium.PolyLine([a, b], color=color, weight=4, opacity=0.85, tooltip=label)
     line.add_to(fg)
@@ -497,25 +600,41 @@ def build_q2_centers_map(
 
     # --- буферні зони ------------------------------------------------------
     fg_buffers = folium.FeatureGroup(name="Буферні зони (100 / 250 км)", show=True)
-    gdf_buf = _prepare_gdf(buffers_gdf, ["year", "radius_km", "share_attack_days", "n_nodes", "attack_days"])
+    gdf_buf = _prepare_gdf(
+        buffers_gdf,
+        ["year", "radius_km", "share_nodes", "share_attack_days", "n_nodes", "attack_days"],
+    )
     if gdf_buf is not None:
         if "radius_km" in gdf_buf.columns:
             gdf_buf = gdf_buf.sort_values("radius_km", ascending=False)
 
         def buf_style(feat: dict) -> dict:
             props = feat["properties"]
-            radius = props.get("radius_km") or 0
+            raw_r = props.get("radius_km")
+            radius = float(raw_r) if raw_r is not None and pd.notna(raw_r) else 0.0
+            raw_yr = props.get("year")
+            try:
+                yr_key = int(raw_yr) if raw_yr is not None else None
+            except (TypeError, ValueError):
+                yr_key = raw_yr
             return {
-                "color": YEAR_COLORS.get(props.get("year"), "#111827"),
+                "color": YEAR_COLORS.get(yr_key, "#111827"),
                 "weight": 2,
                 "dashArray": "8, 6" if radius >= 200 else None,
                 "fillOpacity": 0.05 if radius >= 200 else 0.1,
             }
 
-        fields = [c for c in ("year", "radius_km", "share_attack_days", "n_nodes", "attack_days") if c in gdf_buf.columns]
+        fields = [
+            c for c in ("year", "radius_km", "share_nodes", "share_attack_days", "n_nodes", "attack_days")
+            if c in gdf_buf.columns
+        ]
         aliases_map = {
-            "year": "Рік", "radius_km": "Радіус, км", "share_attack_days": "Частка днів атак",
-            "n_nodes": "Вузлів у зоні", "attack_days": "Днів атак у зоні",
+            "year": "Рік",
+            "radius_km": "Радіус, км",
+            "share_nodes": "Частка вузлів",
+            "share_attack_days": "Частка днів атак",
+            "n_nodes": "Вузлів у зоні",
+            "attack_days": "Днів атак у зоні",
         }
         folium.GeoJson(
             gdf_buf,
@@ -539,7 +658,11 @@ def build_q2_centers_map(
         bary_nodes = _as_list(info.get("barycenter_nodes"))
         center_nodes = _as_list(info.get("center_nodes"))
         periphery = _as_list(info.get("periphery_nodes"))
-        extra = {k: info.get(k) for k in ("radius", "diameter", "n_nodes", "n_edges") if info.get(k) is not None}
+        extra = {
+            k: info.get(k)
+            for k in ("lcc_size", "radius", "diameter", "n_nodes", "n_edges")
+            if info.get(k) is not None
+        }
 
         for node in center_nodes:
             ll = _node_latlon(node)
@@ -688,23 +811,24 @@ def build_q3_hubs_map(
     fg_edges = folium.FeatureGroup(name=f"Найсильніші зв’язки (weight ≥ {min_edge_weight})", show=False)
     coords = nodes.drop_duplicates("geonameid").set_index("geonameid")[["latitude", "longitude"]].to_dict("index") \
         if "geonameid" in nodes.columns else {}
-    strong = edges_df[edges_df["weight"] >= min_edge_weight].sort_values("weight", ascending=False).head(400)
-    if not strong.empty:
-        g_strong = nx.from_pandas_edgelist(strong, "source", "target", edge_attr="weight")
-        w_min, w_max = strong["weight"].min(), strong["weight"].max()
-        # спочатку слабші, щоб сильніші лінії малювались зверху
-        for u, v, data in sorted(g_strong.edges(data=True), key=lambda e: e[2]["weight"]):
-            if u not in coords or v not in coords:
-                continue
-            w = data["weight"]
-            t = (w - w_min) / (w_max - w_min) if w_max > w_min else 1.0
-            folium.PolyLine(
-                [[coords[u]["latitude"], coords[u]["longitude"]], [coords[v]["latitude"], coords[v]["longitude"]]],
-                color="#334155",
-                weight=1 + 7 * t,
-                opacity=0.35 + 0.5 * t,
-                tooltip=f"{names.get(u, u)} — {names.get(v, v)}: {w} спільних днів",
-            ).add_to(fg_edges)
+    if edges_df is not None and not edges_df.empty and {"source", "target", "weight"} <= set(edges_df.columns):
+        strong = edges_df[edges_df["weight"] >= min_edge_weight].sort_values("weight", ascending=False).head(400)
+        if not strong.empty:
+            g_strong = nx.from_pandas_edgelist(strong, "source", "target", edge_attr="weight")
+            w_min, w_max = strong["weight"].min(), strong["weight"].max()
+            # спочатку слабші, щоб сильніші лінії малювались зверху
+            for u, v, data in sorted(g_strong.edges(data=True), key=lambda e: e[2]["weight"]):
+                if u not in coords or v not in coords:
+                    continue
+                w = data["weight"]
+                t = (w - w_min) / (w_max - w_min) if w_max > w_min else 1.0
+                folium.PolyLine(
+                    [[coords[u]["latitude"], coords[u]["longitude"]], [coords[v]["latitude"], coords[v]["longitude"]]],
+                    color="#334155",
+                    weight=1 + 7 * t,
+                    opacity=0.35 + 0.5 * t,
+                    tooltip=f"{names.get(u, u)} — {names.get(v, v)}: {w} спільних днів",
+                ).add_to(fg_edges)
     fg_edges.add_to(m)
 
     # --- вузли: хаби (PageRank) + мости (betweenness) ----------------------
@@ -712,8 +836,10 @@ def build_q3_hubs_map(
     fg_bridges = folium.FeatureGroup(name="Мости: топ-10 betweenness", show=True)
 
     pr_max = float(nodes["pagerank"].max()) if "pagerank" in nodes.columns and len(nodes) else 0.0
-    top_bridges = set(nodes.nlargest(10, "betweenness").index) if "betweenness" in nodes.columns else set()
-    top_hubs = set(nodes.nlargest(10, "pagerank").index) if "pagerank" in nodes.columns else set()
+    if not math.isfinite(pr_max):
+        pr_max = 0.0
+    top_bridges = set(nodes.nlargest(10, "betweenness").index) if "betweenness" in nodes.columns and len(nodes) else set()
+    top_hubs = set(nodes.nlargest(10, "pagerank").index) if "pagerank" in nodes.columns and len(nodes) else set()
     if "pagerank" in nodes.columns:
         nodes = nodes.sort_values("pagerank")  # великі кружки — зверху
 
@@ -726,10 +852,15 @@ def build_q3_hubs_map(
 
     for idx, row in zip(nodes.index, nodes.itertuples()):
         zone_label, color = _front_zone(row)
-        pr = float(getattr(row, "pagerank", 0) or 0)
-        radius = 3 + 15 * math.sqrt(pr / pr_max) if pr_max > 0 else 5
-        in_core = bool(getattr(row, "in_max_k_core", False))
-        name = getattr(row, "asciiname", getattr(row, "geonameid", "вузол"))
+        raw_pr = getattr(row, "pagerank", 0)
+        pr = float(raw_pr) if not _is_na(raw_pr) and math.isfinite(float(raw_pr)) else 0.0
+        radius = 3 + 15 * math.sqrt(max(pr, 0.0) / pr_max) if pr_max > 0 else 5
+        raw_core = getattr(row, "in_max_k_core", False)
+        in_core = bool(raw_core) if not _is_na(raw_core) else False
+        raw_name = getattr(row, "asciiname", None)
+        if _is_na(raw_name):
+            raw_name = getattr(row, "geonameid", "вузол")
+        name = str(raw_name)
         tags = []
         if idx in top_hubs:
             tags.append("хаб (топ-10 PageRank)")
@@ -749,13 +880,15 @@ def build_q3_hubs_map(
             fill_color=color,
             fill_opacity=0.75,
             tooltip=f"{name} · PR {pr:.4f} · {zone_label}",
-            popup=folium.Popup(_popup_html(str(name), metrics), max_width=340),
+            popup=folium.Popup(_popup_html(name, metrics), max_width=340),
         ).add_to(fg_nodes)
 
         if idx in top_bridges:
+            raw_bw = getattr(row, "betweenness", 0)
+            bw = float(raw_bw) if not _is_na(raw_bw) and math.isfinite(float(raw_bw)) else 0.0
             folium.Marker(
                 [row.latitude, row.longitude],
-                tooltip=f"Міст: {name} (betweenness {getattr(row, 'betweenness', 0):.4f})",
+                tooltip=f"Міст: {name} (betweenness {bw:.4f})",
                 popup=folium.Popup(_popup_html(f"Міст: {name}", metrics), max_width=340),
                 icon=folium.Icon(color="black", icon="exchange", prefix="fa"),
             ).add_to(fg_bridges)

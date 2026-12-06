@@ -1,7 +1,5 @@
 """Data loading, filtering, control-status enrichment, and aggregation for VIINA 2.0 UAV data."""
 
-from __future__ import annotations
-
 from collections import Counter
 from itertools import combinations
 from pathlib import Path
@@ -58,20 +56,24 @@ def clean_uav_events(
     event_csv: Path,
     year: int,
     matched_cutoff_mmdd: int = 1204,
+    russian_only: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     """Load VIINA event_1pd CSV and filter to clean military UAV events in Ukraine.
 
     Filtering steps (recorded in the returned audit dictionary):
     1. Keep military UAV events (`t_uav_b == 1` and `t_mil_b == 1`) to exclude civilian/5G false positives.
-    2. Drop records missing `geonameid`, `longitude`, or `latitude` (ungeocoded or outside UA GeoNames gazetteer).
-    3. Drop province-level geocodes (`GEO_PRECISION == 'ADM1'`) because they snap oblast-wide news to centroid villages.
-    4. Guard coordinates against Ukraine's bounding box (`UKRAINE_BBOX`).
+    2. When `russian_only` is True, keep only attacks initiated by Russian forces (`a_rus_init_b == 1`).
+    3. Drop records missing `geonameid`, `longitude`, or `latitude` (ungeocoded or outside UA GeoNames gazetteer).
+    4. Drop province-level geocodes (`GEO_PRECISION == 'ADM1'`) because they snap oblast-wide news to centroid villages.
+    5. Guard coordinates against Ukraine's bounding box (`UKRAINE_BBOX`).
 
     Args:
         event_csv: Path to a raw ``event_1pd_latest_<year>.csv`` file.
         year: Calendar year of the dataset (e.g., ``2025`` or ``2026``).
         matched_cutoff_mmdd: Month-day integer cutoff (``MMDD``, default ``1204``) for
             marking records inside the comparable seasonal window across years.
+        russian_only: If ``True`` (default), retain only events initiated by Russian or
+            Russian-aligned forces (``a_rus_init_b == 1``).
 
     Returns:
         Tuple ``(cleaned_df, audit_stats)`` where ``cleaned_df`` is the filtered event
@@ -86,6 +88,10 @@ def clean_uav_events(
 
     df = df[df["t_mil_b"] == 1].copy()
     stats["after_t_mil"] = int(len(df))
+
+    if russian_only:
+        df = df[df["a_rus_init_b"] == 1].copy()
+        stats["after_a_rus_init"] = int(len(df))
 
     df = df.dropna(subset=["geonameid", "longitude", "latitude"]).copy()
     stats["after_valid_geo"] = int(len(df))
@@ -142,29 +148,37 @@ def enrich_with_control(
     # Filter control chunks to relevant geonameids to keep memory overhead low on 12M-row files.
     target_ids = set(events["geonameid"].unique())
     chunks = []
-    for chunk in pd.read_csv(control_csv, usecols=usecols, chunksize=500_000):
-        sub = chunk[chunk["geonameid"].isin(target_ids)]
-        if not sub.empty:
-            chunks.append(sub)
-    ctrl = pd.concat(chunks, ignore_index=True)
+    if target_ids:
+        for chunk in pd.read_csv(control_csv, usecols=usecols, chunksize=500_000):
+            sub = chunk[chunk["geonameid"].isin(target_ids)]
+            if not sub.empty:
+                chunks.append(sub)
 
-    ctrl["geonameid"] = ctrl["geonameid"].astype(int)
-    ctrl["date"] = ctrl["date"].astype(int)
+    if chunks:
+        ctrl = pd.concat(chunks, ignore_index=True)
+        ctrl["geonameid"] = ctrl["geonameid"].astype(int)
+        ctrl["date"] = ctrl["date"].astype(int)
+        merged = events.merge(ctrl, on=["geonameid", "date"], how="left")
+    else:
+        merged = events.copy()
+        merged["status"] = np.nan
+        if has_distfront:
+            merged["distfront_ucm"] = np.nan
 
-    merged = events.merge(ctrl, on=["geonameid", "date"], how="left")
     if not has_distfront:
         merged["distfront_ucm"] = np.nan
 
     if baseline_control_2026_csv is not None and baseline_control_2026_csv.exists():
         b_chunks = []
-        for chunk in pd.read_csv(
-            baseline_control_2026_csv,
-            usecols=["geonameid", "date", "distfront_ucm", "status"],
-            chunksize=500_000,
-        ):
-            sub = chunk[(chunk["date"] == 20260101) & (chunk["geonameid"].isin(target_ids))]
-            if not sub.empty:
-                b_chunks.append(sub)
+        if target_ids:
+            for chunk in pd.read_csv(
+                baseline_control_2026_csv,
+                usecols=["geonameid", "date", "distfront_ucm", "status"],
+                chunksize=500_000,
+            ):
+                sub = chunk[(chunk["date"] == 20260101) & (chunk["geonameid"].isin(target_ids))]
+                if not sub.empty:
+                    b_chunks.append(sub)
         if b_chunks:
             base = pd.concat(b_chunks, ignore_index=True).drop(columns=["date"])
             base = base.rename(
@@ -174,6 +188,9 @@ def enrich_with_control(
                 }
             )
             merged = merged.merge(base, on="geonameid", how="left")
+        else:
+            merged["distfront_20260101_km"] = np.nan
+            merged["status_20260101"] = np.nan
 
     return merged
 
@@ -208,6 +225,26 @@ def aggregate_daily_places(events: pd.DataFrame) -> pd.DataFrame:
         Deduplicated DataFrame with one row per ``(date, geonameid)``, canonical
         median coordinates, report counts, territorial status, and max-aggregated flags.
     """
+    if events.empty:
+        cols = [
+            "date",
+            "geonameid",
+            "n_event_rows",
+            "total_reports",
+            "year",
+            "date_dt",
+            "month",
+            "in_matched_window",
+            "status",
+            "distfront_ucm",
+        ]
+        for extra in ("distfront_20260101_km", "status_20260101"):
+            if extra in events.columns:
+                cols.append(extra)
+        cols.extend(c for c in TACTIC_ACTOR_COLS if c in events.columns)
+        cols.extend(["longitude", "latitude", "asciiname", "ADM1_NAME", "ADM2_NAME", "feature_code"])
+        return pd.DataFrame(columns=cols)
+
     # Compute canonical per-settlement coordinates to eliminate 1e-6 rounding jitter.
     canonical_coords = (
         events.groupby("geonameid", as_index=False)
@@ -256,6 +293,31 @@ def build_node_table(daily_places: pd.DataFrame) -> pd.DataFrame:
         coordinates, ``attack_days``, tactic/actor shares, ``distfront_ref_km``,
         ``distfront_source``, and ``frontline_zone``.
     """
+    if daily_places.empty:
+        cols = [
+            "geonameid",
+            "asciiname",
+            "ADM1_NAME",
+            "ADM2_NAME",
+            "feature_code",
+            "longitude",
+            "latitude",
+            "attack_days",
+            "total_event_rows",
+            "total_reports",
+            "first_date",
+            "last_date",
+            "modal_status",
+            "median_distfront_ucm",
+        ]
+        if "distfront_20260101_km" in daily_places.columns:
+            cols.append("median_distfront_20260101_km")
+        for col in ["a_rus_init_b", "a_ukr_init_b", "t_aad_b", "t_property_b", "t_civcas_b"]:
+            if col in daily_places.columns:
+                cols.append(f"share_{col}")
+        cols.extend(["distfront_source", "distfront_ref_km", "frontline_zone"])
+        return pd.DataFrame(columns=cols)
+
     agg_spec: dict[str, tuple[str, str | object]] = {
         "asciiname": ("asciiname", "first"),
         "ADM1_NAME": ("ADM1_NAME", "first"),

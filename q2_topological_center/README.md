@@ -45,7 +45,7 @@
    - Виміряти відстані (`.distance() / 1e3`, км) між топологічним і географічним центрами та їхній зсув між 2025 і 2026 роками.
    - Побудувати буферні кільця `.buffer(100_000)` і `.buffer(250_000)` та порахувати частку атакованих пунктів і днів атак у кожному радіусі.
 
-> **Поточний статус:** файл `q2_analysis.py` містить **mock-реалізацію** зі збереженими інтерфейсами. Замініть mock-логіку на реальні обчислення `NetworkX` (`eccentricity`, `center`, `barycenter`, `closeness_centrality`, `periphery`).
+> **Поточний статус:** `q2_analysis.py` містить повну реальну реалізацію: виділення найбільшої компоненти зв’язності (`LCC`), обчислення `eccentricity`, `center`, `barycenter`, `closeness_centrality`, `periphery`, `radius`, `diameter`, найкоротших шляхів від барицентра до периферії (`shortest_paths`), незваженого та зваженого географічних центроїдів (`EPSG:32636`), а також буферних зон охоплення (`100 км`, `250 км`).
 
 ---
 
@@ -57,15 +57,16 @@
 
 - **Вхід (`Input`):**
   - `G: nx.Graph` — зважений граф синхронних атак.
-  - `nodes_gdf: gpd.GeoDataFrame` — точкова геометрія населених пунктів у `EPSG:32636` (`geonameid`, `asciiname`, `ADM1_NAME`, `attack_days`).
+  - `nodes_gdf: gpd.GeoDataFrame` — точкова геометрія населених пунктів (у `EPSG:32636` або іншій валідній CRS) із колонками `geonameid`, `asciiname`, `ADM1_NAME`, `attack_days`.
   - `year: int` — рік дослідження (`2025` або `2026`).
 - **Вихід (`Output`):** словник `dict[str, Any]` із ключами:
-  - `year` (`int`), `lcc_size` (`int`), `radius` (`int`), `diameter` (`int`);
-  - `center_nodes`, `barycenter_nodes`, `periphery_nodes` (`list[dict]` із полями `geonameid`, `asciiname`, `ADM1_NAME`, `geometry`);
-  - `geo_centroid`, `weighted_geo_centroid` (`shapely.Point` у `EPSG:32636`);
+  - `year` (`int`), `n_nodes` (`int`), `n_edges` (`int`), `lcc_size` (`int`), `radius` (`int`), `diameter` (`int`);
+  - `center_nodes`, `barycenter_nodes`, `periphery_nodes` (`list[dict]` із полями `geonameid`, `asciiname`, `ADM1_NAME`, `geometry`, `attack_days`, `closeness`, `eccentricity` і, за наявності, `latitude`, `longitude`);
+  - `shortest_paths` (`dict[int, list[dict]]`) — найкоротші шляхи графом від головного барицентра до перших 20 периферійних вузлів;
+  - `geo_centroid`, `geo_representative_point`, `weighted_geo_centroid` (`shapely.Point` у `EPSG:32636`);
   - `center_to_centroid_km`, `barycenter_to_centroid_km` (`float`);
   - `nodes_enriched_gdf` (`gpd.GeoDataFrame` з колонками `is_center`, `is_barycenter`, `is_periphery`, `closeness`, `eccentricity`);
-  - `is_mock` (`bool`).
+  - `is_mock` (`bool`, завжди `False`).
 
 ### 2. `analyze_center_shift_and_buffers(center_2025, center_2026, nodes_2025_gdf, nodes_2026_gdf, radii_km=(100, 250))`
 
@@ -73,8 +74,8 @@
 
 - **Вхід (`Input`):**
   - `center_2025`, `center_2026: dict[str, Any]` — результати `find_topological_and_geo_centers`.
-  - `nodes_2025_gdf`, `nodes_2026_gdf: gpd.GeoDataFrame` — точкові GeoDataFrame у `EPSG:32636`.
+  - `nodes_2025_gdf`, `nodes_2026_gdf: gpd.GeoDataFrame` — точкові GeoDataFrame у `EPSG:32636` (або іншій валідній CRS).
   - `radii_km: tuple[int, ...] = (100, 250)` — радіуси буферних зон у кілометрах.
 - **Вихід (`Output`):** кортеж `(summary_df, buffers_gdf)`:
   - `summary_df: pd.DataFrame` — зведена таблиця відстаней і відсотків (`metric`, `value`, `unit`, `is_mock`).
-  - `buffers_gdf: gpd.GeoDataFrame` (CRS `EPSG:32636`) — полігони буферних кіл із колонками `year`, `radius_km`, `share_nodes`, `share_attack_days`, `is_mock`, `geometry`.
+  - `buffers_gdf: gpd.GeoDataFrame` (CRS `EPSG:32636`) — полігони буферних кіл із колонками `year`, `radius_km`, `n_nodes`, `attack_days`, `share_nodes`, `share_attack_days`, `is_mock`, `geometry`.

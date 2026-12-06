@@ -8,8 +8,6 @@
 ``union_all`` / ``intersection`` / ``difference`` / ``symmetric_difference``.
 """
 
-from __future__ import annotations
-
 import geopandas as gpd
 import networkx as nx
 import pandas as pd
