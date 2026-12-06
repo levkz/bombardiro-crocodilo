@@ -5,8 +5,6 @@
 та рахуємо площу ядра за полігонами з gn_UA_tess.geojson.
 """
 
-from __future__ import annotations
-
 import geopandas as gpd
 import networkx as nx
 import pandas as pd

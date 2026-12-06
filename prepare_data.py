@@ -1,7 +1,5 @@
 """Prepare and clean VIINA 2.0 UAV datasets (2022-2026) into Data/processed/."""
 
-from __future__ import annotations
-
 import json
 from pathlib import Path
 
@@ -29,7 +27,12 @@ def process_year(
     event_csv = DATA_DIR / f"event_1pd_latest_{year}.csv"
     control_csv = DATA_DIR / f"control_latest_{year}.csv"
 
-    cleaned, audit = clean_uav_events(event_csv, year=year, matched_cutoff_mmdd=1204)
+    cleaned, audit = clean_uav_events(
+        event_csv,
+        year=year,
+        matched_cutoff_mmdd=1204,
+        russian_only=True,
+    )
     enriched = enrich_with_control(
         cleaned,
         control_csv=control_csv,

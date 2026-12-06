@@ -1,9 +1,8 @@
 """Graph and geospatial utilities for analyzing prepared VIINA 2.0 UAV datasets."""
 
-from __future__ import annotations
-
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 import geopandas as gpd
 import networkx as nx
