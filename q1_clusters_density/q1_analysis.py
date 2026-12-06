@@ -1,8 +1,11 @@
-"""Mock implementation for Question 1: Geography & Connectivity Dynamics (Кароліна).
+"""Питання 1: динаміка географії та зв'язності атак БпЛА, 2025 vs 2026 (Кароліна).
 
-Replace the mock bodies with full NetworkX (Louvain, modularity, density,
-average_clustering) and GeoPandas (concave_hull, convex_hull, area, union_all,
-intersection, symmetric_difference) computations while preserving signatures.
+Графова частина (NetworkX): спільноти Лувена, модулярність, щільність графа
+та зважена локальна згрупованість.
+Геопросторова частина (GeoPandas): для кожної спільноти будуємо полігон
+``concave_hull`` (і для порівняння ``convex_hull``), рахуємо площу в км²,
+а потім порівнюємо загальні території 2025 та 2026 років через
+``union_all`` / ``intersection`` / ``difference`` / ``symmetric_difference``.
 """
 
 from __future__ import annotations
@@ -10,7 +13,68 @@ from __future__ import annotations
 import geopandas as gpd
 import networkx as nx
 import pandas as pd
-from shapely.geometry import Polygon
+from shapely.geometry import MultiPoint, Polygon
+from shapely.geometry.base import BaseGeometry
+
+# Проєкція в метрах (UTM 36N): у градусах площу рахувати не можна
+CRS_METRIC = "EPSG:32636"
+
+# Радіус "кружечка" навколо міст для маленьких кластерів (< 3 точок),
+# де опуклу/увігнуту оболонку побудувати неможливо
+SMALL_CLUSTER_BUFFER_M = 10_000
+
+CLUSTER_COLUMNS = [
+    "community_id",
+    "n_nodes",
+    "total_attack_days",
+    "density",
+    "main_regions",
+    "hull_type",
+    "area_km2",
+    "convex_area_km2",
+    "is_mock",
+    "geometry",
+]
+
+
+def _to_metric(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Переводить GeoDataFrame у EPSG:32636, якщо він ще не в цій проєкції."""
+    if gdf.crs is None or gdf.crs.to_epsg() != 32636:
+        return gdf.to_crs(CRS_METRIC)
+    return gdf
+
+
+def _km2(geom: BaseGeometry) -> float:
+    """Площа геометрії (м² у EPSG:32636) → км², округлена до 2 знаків."""
+    return round(float(geom.area) / 1e6, 2)
+
+
+def _cluster_polygons(points: gpd.GeoSeries, hull_ratio: float) -> tuple[BaseGeometry, BaseGeometry, str]:
+    """Будує увігнуту та опуклу оболонки для точок одного кластера.
+
+    Returns:
+        ``(concave_geom, convex_geom, hull_type)``. Якщо точок < 3 або вони
+        лежать на одній лінії (оболонка не є полігоном), обидві геометрії —
+        буфер радіусом ``SMALL_CLUSTER_BUFFER_M`` навколо точок,
+        а ``hull_type == "buffer"``.
+    """
+    multipoint = MultiPoint(list(points))
+    if len(points) >= 3:
+        hull_series = gpd.GeoSeries([multipoint], crs=points.crs)
+        concave = hull_series.concave_hull(ratio=hull_ratio).iloc[0]
+        convex = hull_series.convex_hull.iloc[0]
+        if isinstance(concave, Polygon) and isinstance(convex, Polygon) and concave.area > 0:
+            return concave, convex, "concave"
+
+    buffered = points.buffer(SMALL_CLUSTER_BUFFER_M).union_all()
+    return buffered, buffered, "buffer"
+
+
+def _main_regions(grp: pd.DataFrame, top: int = 3) -> str:
+    """Найчастіші області (ADM1_NAME) у кластері, через кому."""
+    if "ADM1_NAME" not in grp.columns:
+        return ""
+    return ", ".join(grp["ADM1_NAME"].dropna().value_counts().head(top).index.astype(str))
 
 
 def detect_attack_clusters(
@@ -19,90 +83,92 @@ def detect_attack_clusters(
     hull_ratio: float = 0.3,
     seed: int = 42,
 ) -> tuple[gpd.GeoDataFrame, dict[str, float | int]]:
-    """[MOCK] Detect UAV co-occurrence communities and compute their spatial hulls.
+    """Знаходить кластери синхронних атак (Лувен) і будує для них полігони.
 
     Args:
-        G: Weighted undirected co-occurrence ``nx.Graph`` for a single year/window
-            (edges carry ``weight``).
-        nodes_gdf: ``gpd.GeoDataFrame`` of settlement point geometries projected in
-            metric CRS ``EPSG:32636``, containing ``geonameid`` and ``attack_days``.
-        hull_ratio: Concavity parameter passed to ``GeoSeries.concave_hull`` in ``[0, 1]``
-            when building cluster polygons (unused in mock).
-        seed: Random seed for reproducible Louvain community detection (unused in mock).
+        G: зважений неорієнтований граф синхронних атак за один рік/вікно
+            (на ребрах є ``weight`` — кількість спільних днів атак).
+        nodes_gdf: точки населених пунктів (бажано в ``EPSG:32636``) з колонками
+            ``geonameid`` та ``attack_days`` (і за наявності ``ADM1_NAME``).
+        hull_ratio: параметр увігнутості для ``GeoSeries.concave_hull`` у ``[0, 1]``
+            (менше — щільніше облягає точки, 1 — те саме, що convex hull).
+        seed: зерно для відтворюваного ``louvain_communities``.
 
     Returns:
-        Tuple ``(clusters_gdf, graph_stats)``:
-        - ``clusters_gdf``: ``gpd.GeoDataFrame`` (CRS ``EPSG:32636``) with one polygon
-          row per detected community and columns:
-          ``['community_id', 'n_nodes', 'total_attack_days', 'area_km2',
-          'convex_area_km2', 'is_mock', 'geometry']``.
-        - ``graph_stats``: ``dict`` with keys ``'n_nodes'``, ``'n_edges'``,
-          ``'density'``, ``'avg_clustering'``, ``'modularity'``, ``'n_communities'``,
-          ``'total_cluster_area_km2'``, ``'is_mock'``.
+        ``(clusters_gdf, graph_stats)``:
+        - ``clusters_gdf`` (CRS ``EPSG:32636``): по рядку на спільноту з колонками
+          ``community_id``, ``n_nodes``, ``total_attack_days``, ``density``
+          (щільність підграфа кластера), ``main_regions``, ``hull_type``,
+          ``area_km2`` (concave hull), ``convex_area_km2``, ``is_mock``, ``geometry``.
+          ``community_id = 0`` — найбільший кластер.
+        - ``graph_stats``: ``n_nodes``, ``n_edges``, ``density``, ``avg_clustering``,
+          ``modularity``, ``n_communities``, ``total_cluster_area_km2``
+          (площа об'єднання полігонів, без подвійного рахунку перекриттів), ``is_mock``.
     """
-    _ = (hull_ratio, seed)
-    utm_gdf = nodes_gdf.to_crs("EPSG:32636") if nodes_gdf.crs != "EPSG:32636" else nodes_gdf
+    utm_gdf = _to_metric(nodes_gdf)
     active = utm_gdf[utm_gdf["geonameid"].isin(G.nodes())].copy()
 
-    if active.empty:
-        empty_gdf = gpd.GeoDataFrame(
-            columns=[
-                "community_id",
-                "n_nodes",
-                "total_attack_days",
-                "area_km2",
-                "convex_area_km2",
-                "is_mock",
-                "geometry",
-            ],
-            geometry="geometry",
-            crs="EPSG:32636",
-        )
+    # Порожній граф — порожній результат з правильними колонками
+    if active.empty or G.number_of_nodes() == 0:
+        empty_gdf = gpd.GeoDataFrame(columns=CLUSTER_COLUMNS, geometry="geometry", crs=CRS_METRIC)
         return empty_gdf, {
-            "n_nodes": 0,
-            "n_edges": 0,
+            "n_nodes": int(G.number_of_nodes()),
+            "n_edges": int(G.number_of_edges()),
             "density": 0.0,
             "avg_clustering": 0.0,
             "modularity": 0.0,
             "n_communities": 0,
             "total_cluster_area_km2": 0.0,
-            "is_mock": True,
+            "is_mock": False,
         }
 
-    # [MOCK] Partition active nodes into 2 synthetic east/west clusters by median X coordinate.
-    median_x = active.geometry.x.median()
-    active["community_id"] = (active.geometry.x >= median_x).astype(int)
+    # 1. Спільноти Лувена: групи міст, які найчастіше атакують в одні дні.
+    #    Сортуємо від найбільшої, щоб community_id був стабільним і зрозумілим.
+    communities = nx.community.louvain_communities(G, weight="weight", seed=seed)
+    communities = sorted(communities, key=lambda c: (-len(c), min(c)))
 
+    # 2. Глобальні метрики зв'язності
+    modularity = nx.community.modularity(G, communities, weight="weight")
+    density = nx.density(G)
+    avg_clustering = nx.average_clustering(G, weight="weight")
+
+    node_to_comm = {node: cid for cid, comm in enumerate(communities) for node in comm}
+    active["community_id"] = active["geonameid"].map(node_to_comm).astype(int)
+
+    # 3. Полігон для кожної спільноти
     rows = []
     for cid, grp in active.groupby("community_id"):
-        hull = grp.geometry.union_all().convex_hull
-        if isinstance(hull, Polygon):
-            poly = hull
-        else:
-            poly = grp.geometry.buffer(15_000).union_all()
-        area_km2 = float(poly.area / 1e6)
+        concave, convex, hull_type = _cluster_polygons(grp.geometry, hull_ratio)
+        attack_days = int(grp["attack_days"].sum()) if "attack_days" in grp.columns else 0
         rows.append(
             {
                 "community_id": int(cid),
                 "n_nodes": int(len(grp)),
-                "total_attack_days": int(grp["attack_days"].sum()) if "attack_days" in grp else 0,
-                "area_km2": round(area_km2, 2),
-                "convex_area_km2": round(area_km2, 2),
-                "is_mock": True,
-                "geometry": poly,
+                "total_attack_days": attack_days,
+                "density": round(float(nx.density(G.subgraph(communities[cid]))), 4),
+                "main_regions": _main_regions(grp),
+                "hull_type": hull_type,
+                "area_km2": _km2(concave),
+                "convex_area_km2": _km2(convex),
+                "is_mock": False,
+                "geometry": concave,
             }
         )
+    clusters_gdf = gpd.GeoDataFrame(rows, columns=CLUSTER_COLUMNS, geometry="geometry", crs=CRS_METRIC)
 
-    clusters_gdf = gpd.GeoDataFrame(rows, geometry="geometry", crs="EPSG:32636")
+    # Оболонки різних кластерів можуть перекриватися, тому загальну площу
+    # рахуємо через об'єднання, а не через .sum()
+    total_area = _km2(clusters_gdf.geometry.union_all())
+
     stats: dict[str, float | int] = {
         "n_nodes": int(G.number_of_nodes()),
         "n_edges": int(G.number_of_edges()),
-        "density": round(float(nx.density(G)), 4) if G.number_of_nodes() > 1 else 0.0,
-        "avg_clustering": 0.05,  # [MOCK] placeholder value
-        "modularity": 0.10,  # [MOCK] placeholder value
-        "n_communities": int(len(clusters_gdf)),
-        "total_cluster_area_km2": round(float(clusters_gdf["area_km2"].sum()), 2),
-        "is_mock": True,
+        "density": round(float(density), 4),
+        "avg_clustering": round(float(avg_clustering), 4),
+        "modularity": round(float(modularity), 4),
+        "n_communities": int(len(communities)),
+        "total_cluster_area_km2": total_area,
+        "is_mock": False,
     }
     return clusters_gdf, stats
 
@@ -111,58 +177,49 @@ def compare_cluster_territories(
     clusters_2025: gpd.GeoDataFrame,
     clusters_2026: gpd.GeoDataFrame,
 ) -> tuple[gpd.GeoDataFrame, pd.DataFrame]:
-    """[MOCK] Compare 2025 and 2026 cluster footprints via spatial set operations.
+    """Порівнює території кластерів 2025 та 2026 років операціями над множинами.
 
     Args:
-        clusters_2025: ``gpd.GeoDataFrame`` of 2025 cluster polygons (CRS ``EPSG:32636``),
-            as returned by :func:`detect_attack_clusters`.
-        clusters_2026: ``gpd.GeoDataFrame`` of 2026 cluster polygons (CRS ``EPSG:32636``),
-            as returned by :func:`detect_attack_clusters`.
+        clusters_2025: полігони кластерів 2025 року (результат :func:`detect_attack_clusters`).
+        clusters_2026: полігони кластерів 2026 року (результат :func:`detect_attack_clusters`).
 
     Returns:
-        Tuple ``(territory_diff_gdf, comparison_df)``:
-        - ``territory_diff_gdf``: ``gpd.GeoDataFrame`` (CRS ``EPSG:32636``) with rows for
-          ``'persistent_intersection'``, ``'changed_symmetric_diff'``, and ``'new_in_2026'``,
-          columns ``['zone_type', 'area_km2', 'is_mock', 'geometry']``.
-        - ``comparison_df``: ``pd.DataFrame`` summarizing area overlap and change metrics
-          (columns: ``['metric', 'value_km2', 'is_mock']``).
+        ``(territory_diff_gdf, comparison_df)``:
+        - ``territory_diff_gdf`` (CRS ``EPSG:32636``): рядки
+          ``persistent_intersection`` (2025 ∩ 2026), ``changed_symmetric_diff``
+          (2025 △ 2026), ``new_in_2026`` (2026 \\ 2025), ``lost_since_2025``
+          (2025 \\ 2026); колонки ``zone_type``, ``area_km2``, ``is_mock``, ``geometry``.
+        - ``comparison_df``: площі у км² (``metric``, ``value_km2``, ``is_mock``).
     """
-    fp_25 = clusters_2025.to_crs("EPSG:32636").geometry.union_all()
-    fp_26 = clusters_2026.to_crs("EPSG:32636").geometry.union_all()
+    # Зливаємо всі кластери року в один "відбиток" (перекриття рахуються один раз)
+    fp_25 = _to_metric(clusters_2025).geometry.union_all()
+    fp_26 = _to_metric(clusters_2026).geometry.union_all()
 
-    inter_geom = fp_25.intersection(fp_26)
-    sym_diff_geom = fp_25.symmetric_difference(fp_26)
-    new_26_geom = fp_26.difference(fp_25)
-
-    diff_rows = [
-        {
-            "zone_type": "persistent_intersection",
-            "area_km2": round(float(inter_geom.area / 1e6), 2),
-            "is_mock": True,
-            "geometry": inter_geom,
-        },
-        {
-            "zone_type": "changed_symmetric_diff",
-            "area_km2": round(float(sym_diff_geom.area / 1e6), 2),
-            "is_mock": True,
-            "geometry": sym_diff_geom,
-        },
-        {
-            "zone_type": "new_in_2026",
-            "area_km2": round(float(new_26_geom.area / 1e6), 2),
-            "is_mock": True,
-            "geometry": new_26_geom,
-        },
-    ]
-    territory_diff_gdf = gpd.GeoDataFrame(diff_rows, geometry="geometry", crs="EPSG:32636")
-
-    comparison_df = pd.DataFrame(
+    zones = {
+        "persistent_intersection": fp_25.intersection(fp_26),
+        "changed_symmetric_diff": fp_25.symmetric_difference(fp_26),
+        "new_in_2026": fp_26.difference(fp_25),
+        "lost_since_2025": fp_25.difference(fp_26),
+    }
+    territory_diff_gdf = gpd.GeoDataFrame(
         [
-            {"metric": "footprint_2025_km2", "value_km2": round(float(fp_25.area / 1e6), 2), "is_mock": True},
-            {"metric": "footprint_2026_km2", "value_km2": round(float(fp_26.area / 1e6), 2), "is_mock": True},
-            {"metric": "persistent_intersection_km2", "value_km2": diff_rows[0]["area_km2"], "is_mock": True},
-            {"metric": "symmetric_difference_km2", "value_km2": diff_rows[1]["area_km2"], "is_mock": True},
-            {"metric": "new_in_2026_km2", "value_km2": diff_rows[2]["area_km2"], "is_mock": True},
-        ]
+            {"zone_type": name, "area_km2": _km2(geom), "is_mock": False, "geometry": geom}
+            for name, geom in zones.items()
+        ],
+        geometry="geometry",
+        crs=CRS_METRIC,
+    )
+
+    area = dict(zip(territory_diff_gdf["zone_type"], territory_diff_gdf["area_km2"]))
+    metrics = [
+        ("footprint_2025_km2", _km2(fp_25)),
+        ("footprint_2026_km2", _km2(fp_26)),
+        ("persistent_intersection_km2", area["persistent_intersection"]),
+        ("symmetric_difference_km2", area["changed_symmetric_diff"]),
+        ("new_in_2026_km2", area["new_in_2026"]),
+        ("lost_since_2025_km2", area["lost_since_2025"]),
+    ]
+    comparison_df = pd.DataFrame(
+        [{"metric": m, "value_km2": v, "is_mock": False} for m, v in metrics]
     )
     return territory_diff_gdf, comparison_df

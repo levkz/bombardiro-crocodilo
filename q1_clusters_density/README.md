@@ -38,7 +38,7 @@
    - За бажанням — додатково розрахувати площі через полігони `Data/gn_UA_tess.geojson` (`uav_utils.load_tessellation`).
    - Порівняти загальні території 2025 та 2026 років за допомогою `.union_all()`, `.intersection()`, `.symmetric_difference()` та `.difference()`.
 
-> **Поточний статус:** файл `q1_analysis.py` містить **mock-реалізацію** зі збереженими сигнатурами функцій, щоб `main.ipynb` працював одразу. Замініть тіла функцій на реальні розрахунки.
+> **Поточний статус:** `q1_analysis.py` містить реальну реалізацію: `nx.community.louvain_communities`, `modularity`, `nx.density`, `nx.average_clustering` (зважена), полігони `concave_hull` / `convex_hull` з площами в км² та порівняння територій через `union_all` / `intersection` / `difference` / `symmetric_difference`. Для кластерів із `< 3` точками (або точками на одній лінії) замість оболонки будується буфер 10 км (`hull_type = "buffer"`).
 
 ---
 
@@ -54,8 +54,8 @@
   - `hull_ratio: float = 0.3` — параметр увігнутості для `GeoSeries.concave_hull`.
   - `seed: int = 42` — фіксація випадковості для `louvain_communities`.
 - **Вихід (`Output`):** кортеж `(clusters_gdf, graph_stats)`:
-  - `clusters_gdf: gpd.GeoDataFrame` (CRS `EPSG:32636`) — полігони кластерів із колонками: `community_id`, `n_nodes`, `total_attack_days`, `area_km2`, `convex_area_km2`, `is_mock`, `geometry`.
-  - `graph_stats: dict[str, float | int]` — глобальні метрики графа: `n_nodes`, `n_edges`, `density`, `avg_clustering`, `modularity`, `n_communities`, `total_cluster_area_km2`, `is_mock`.
+  - `clusters_gdf: gpd.GeoDataFrame` (CRS `EPSG:32636`) — полігони кластерів із колонками: `community_id` (`0` — найбільший кластер), `n_nodes`, `total_attack_days`, `density` (щільність підграфа кластера), `main_regions` (топ-3 області `ADM1_NAME`), `hull_type` (`concave` / `buffer`), `area_km2` (concave hull), `convex_area_km2`, `is_mock`, `geometry`.
+  - `graph_stats: dict[str, float | int]` — глобальні метрики графа: `n_nodes`, `n_edges`, `density`, `avg_clustering`, `modularity`, `n_communities`, `total_cluster_area_km2` (площа `union_all` полігонів, без подвійного рахунку перекриттів), `is_mock`.
 
 ### 2. `compare_cluster_territories(clusters_2025, clusters_2026)`
 
@@ -65,5 +65,5 @@
   - `clusters_2025: gpd.GeoDataFrame` — полігони кластерів 2025 року (`EPSG:32636`).
   - `clusters_2026: gpd.GeoDataFrame` — полігони кластерів 2026 року (`EPSG:32636`).
 - **Вихід (`Output`):** кортеж `(territory_diff_gdf, comparison_df)`:
-  - `territory_diff_gdf: gpd.GeoDataFrame` (CRS `EPSG:32636`) — геометрії перетину (`persistent_intersection`), симетричної різниці (`changed_symmetric_diff`) та нових зон 2026 року (`new_in_2026`) із колонками: `zone_type`, `area_km2`, `is_mock`, `geometry`.
+  - `territory_diff_gdf: gpd.GeoDataFrame` (CRS `EPSG:32636`) — геометрії перетину (`persistent_intersection`), симетричної різниці (`changed_symmetric_diff`) нових зон 2026 року (`new_in_2026`) та зон, що зникли після 2025 року (`lost_since_2025`), із колонками: `zone_type`, `area_km2`, `is_mock`, `geometry`.
   - `comparison_df: pd.DataFrame` — зведена таблиця площ у км² (`metric`, `value_km2`, `is_mock`).
